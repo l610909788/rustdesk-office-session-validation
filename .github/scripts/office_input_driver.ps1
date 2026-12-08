@@ -49,6 +49,8 @@ namespace OfficeIntegration {
         [DllImport("user32.dll", CharSet = CharSet.Ansi)]
         private static extern short VkKeyScan(char character);
         [DllImport("user32.dll")]
+        private static extern uint MapVirtualKey(uint key, uint mapType);
+        [DllImport("user32.dll")]
         private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
 
         private const byte VK_SHIFT = 0x10;
@@ -61,12 +63,14 @@ namespace OfficeIntegration {
                     throw new Exception("No virtual-key mapping for " + character);
                 }
                 byte key = (byte)(mapping & 0xff);
+                byte scan = (byte)MapVirtualKey(key, 0);
+                byte shiftScan = (byte)MapVirtualKey(VK_SHIFT, 0);
                 bool shift = (mapping & 0x100) != 0;
-                if (shift) keybd_event(VK_SHIFT, 0, 0, UIntPtr.Zero);
-                keybd_event(key, 0, 0, UIntPtr.Zero);
+                if (shift) keybd_event(VK_SHIFT, shiftScan, 0, UIntPtr.Zero);
+                keybd_event(key, scan, 0, UIntPtr.Zero);
                 System.Threading.Thread.Sleep(30);
-                keybd_event(key, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-                if (shift) keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+                keybd_event(key, scan, KEYEVENTF_KEYUP, UIntPtr.Zero);
+                if (shift) keybd_event(VK_SHIFT, shiftScan, KEYEVENTF_KEYUP, UIntPtr.Zero);
                 System.Threading.Thread.Sleep(30);
             }
         }
