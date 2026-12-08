@@ -257,6 +257,18 @@ jobs:
               time.sleep(3)
           else:
               raise RuntimeError('Remote mouse or keyboard input was not observed')
+          stable_input = expected_input + 'Stable'
+          for _ in range(30):
+              with open('controlled-input.txt', encoding='utf-8-sig') as f:
+                  captured = f.read()
+              if stable_input in captured:
+                  with open('controlled-stability-result.json', 'w') as f:
+                      json.dump({'delayed_input_received': True, 'marker': stable_input}, f)
+                  print('Controlled device received new remote input after the stability interval')
+                  break
+              time.sleep(3)
+          else:
+              raise RuntimeError('Session did not remain usable for delayed remote input')
           '@ | python -
           $logDirectory = Join-Path $env:APPDATA 'RustDesk/log'
           $switchRejected = $false
@@ -293,6 +305,7 @@ jobs:
             controlled-switch-sides-result.txt
             controlled-persistence.json
             controlled-restart-result.json
+            controlled-stability-result.json
           if-no-files-found: warn
       - name: Stop portable controlled client
         if: always()
@@ -475,6 +488,13 @@ jobs:
             -LogPath 'controller-windows.csv'
           Start-Sleep -Seconds 20
           Save-Screen 'controller-session-input.png'
+          Start-Sleep -Seconds 30
+          & '.github/scripts/office_input_driver.ps1' `
+            -Peer $peer `
+            -Marker "$($env:CI_INPUT_EXPECTED)Stable" `
+            -LogPath 'controller-stability-windows.csv'
+          Start-Sleep -Seconds 12
+          Save-Screen 'controller-session-stable.png'
           & '.github/scripts/office_input_driver.ps1' `
             -Peer $peer `
             -Marker $env:CI_INPUT_EXPECTED `
