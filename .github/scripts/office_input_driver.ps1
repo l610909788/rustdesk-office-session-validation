@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Marker,
     [Parameter(Mandatory = $true)]
-    [string]$LogPath
+    [string]$LogPath,
+    [switch]$RequestSwitchSides
 )
 
 if ($Marker -notmatch '^[A-Za-z0-9]+$') {
@@ -12,6 +13,7 @@ if ($Marker -notmatch '^[A-Za-z0-9]+$') {
 }
 
 Add-Type -AssemblyName System.Windows.Forms
+if (-not ([System.Management.Automation.PSTypeName]'OfficeIntegration.WindowTools').Type) {
 Add-Type @'
 using System;
 using System.Collections.Generic;
@@ -75,6 +77,28 @@ namespace OfficeIntegration {
             }
         }
 
+        private static void Tap(byte key) {
+            byte scan = (byte)MapVirtualKey(key, 0);
+            keybd_event(key, scan, 0, UIntPtr.Zero);
+            System.Threading.Thread.Sleep(80);
+            keybd_event(key, scan, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        }
+
+        public static void SendSwitchSidesShortcut() {
+            byte[] modifiers = { 0x11, 0x12, VK_SHIFT }; // Ctrl, Alt, Shift
+            foreach (byte key in modifiers) {
+                keybd_event(key, (byte)MapVirtualKey(key, 0), 0, UIntPtr.Zero);
+                System.Threading.Thread.Sleep(50);
+            }
+            Tap(0x58); // X
+            for (int i = modifiers.Length - 1; i >= 0; i--) {
+                byte key = modifiers[i];
+                keybd_event(key, (byte)MapVirtualKey(key, 0), KEYEVENTF_KEYUP, UIntPtr.Zero);
+            }
+            System.Threading.Thread.Sleep(1500);
+            Tap(0x0D); // Confirm the Switch Sides dialog with Enter.
+        }
+
         public struct RECT {
             public int Left;
             public int Top;
@@ -102,6 +126,7 @@ namespace OfficeIntegration {
     }
 }
 '@
+}
 
 $windows = [OfficeIntegration.WindowTools]::TopLevelWindows()
 $rows = foreach ($window in $windows) {
@@ -136,5 +161,10 @@ $y = [int](($rectangle.Top + $rectangle.Bottom) / 2)
 [OfficeIntegration.WindowTools]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
 [OfficeIntegration.WindowTools]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
 Start-Sleep -Seconds 2
-[OfficeIntegration.WindowTools]::SendText($Marker)
-Write-Output "Sent one click and marker $Marker to window $($target.Title)"
+if ($RequestSwitchSides) {
+    [OfficeIntegration.WindowTools]::SendSwitchSidesShortcut()
+    Write-Output "Sent and confirmed the Switch Sides shortcut in window $($target.Title)"
+} else {
+    [OfficeIntegration.WindowTools]::SendText($Marker)
+    Write-Output "Sent one click and marker $Marker to window $($target.Title)"
+}

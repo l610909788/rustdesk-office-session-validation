@@ -98,7 +98,7 @@ jobs:
           Start-Sleep -Seconds 20
           $process.Refresh()
           if ($process.HasExited) { throw 'Portable controlled child exited at startup' }
-      - name: Verify enrollment and approve test device
+      - name: Verify pending enrollment
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -125,18 +125,98 @@ jobs:
               raise RuntimeError('Portable controlled client did not enroll')
           number = device['device_number']
           print(f"Selected controlled device {number}, enrolled at {device['created_at']}")
-          if device['approval_status'] == 'pending':
-              device = api('POST', f'/api/v1/devices/{number}/approve')['device']
           device = api('PATCH', f'/api/v1/devices/{number}', {'name': expected, 'remarks': 'Disposable Windows integration device'})['device']
-          print(f"Controlled device {number} approval is {device['approval_status']}")
+          if device['approval_status'] != 'pending':
+              raise RuntimeError(f"Fresh controlled device must start pending, got {device['approval_status']}")
+          with open('controlled-number.txt', 'w') as f:
+              f.write(number)
           for _ in range(20):
               device = next(d for d in api('GET', '/api/v1/devices')['devices'] if d['device_number'] == number)
-              if device['approval_status'] == 'approved' and device['presence'] == 'online':
-                  print(f"Controlled device {number} is approved and online")
+              if device['presence'] == 'online':
+                  print(f"Controlled device {number} is pending and online")
                   break
               time.sleep(5)
           else:
               raise RuntimeError(f"Controlled device did not become online: {device['approval_status']}/{device['presence']}, last_seen={device['last_seen_at']}")
+          '@ | python -
+      - name: Reject controlled outgoing connection and verify restart persistence
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          import json, os, subprocess, time
+          helper = ['python', '.github/scripts/office_api.py']
+          expected = os.environ['CI_DEVICE_NAME']
+          for _ in range(40):
+              devices = json.loads(subprocess.check_output(helper + ['GET', '/api/v1/devices'], text=True))['devices']
+              device = next(d for d in devices if d.get('name') == expected)
+              if device['approval_status'] == 'approved' and device['presence'] == 'online':
+                  snapshot = {k: device[k] for k in ('device_number', 'rustdesk_id', 'created_at')}
+                  with open('controlled-identity-before.json', 'w') as f:
+                      json.dump(snapshot, f)
+                  print(f"Approved device {device['device_number']}; preparing controlled restart")
+                  break
+              time.sleep(5)
+          else:
+              raise RuntimeError('Controller did not approve the pending device')
+          '@ | python -
+          $exe = (Resolve-Path 'controlled/RustDesk-Office-controlled-x64.exe').Path
+          Start-Process $exe -ArgumentList @('--connect', '127.0.0.1') | Out-Null
+          $logDirectory = Join-Path $env:APPDATA 'RustDesk/log'
+          $outgoingRejected = $false
+          for ($attempt = 0; $attempt -lt 30 -and -not $outgoingRejected; $attempt++) {
+            Start-Sleep -Seconds 1
+            if (Test-Path $logDirectory) {
+              $outgoingRejected = [bool](Get-ChildItem $logDirectory -File | Select-String -Quiet -Pattern 'Rejected outgoing connection by controlled compile-time role policy')
+            }
+          }
+          if (-not $outgoingRejected) { throw 'Controlled core did not reject a real outgoing connection attempt' }
+          'outgoing_rejected=true' | Set-Content controlled-outgoing-rejection.txt
+          $credentialsPath = Join-Path $env:APPDATA 'RustDesk/config/office-device.json'
+          if (-not (Test-Path $credentialsPath)) { throw 'Controlled device credential file is missing' }
+          $credentials = Get-Content $credentialsPath -Raw | ConvertFrom-Json
+          if (-not $credentials.secret_key.StartsWith('dpapi-v1:')) { throw 'Controlled device secret is not DPAPI protected' }
+          [PSCustomObject]@{
+            dpapi_protected = $true
+            device_number = $credentials.device_number
+          } | ConvertTo-Json | Set-Content controlled-persistence.json
+          Get-Process -Name rustdesk -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 5
+          Start-Process $exe | Out-Null
+          $process = $null
+          for ($attempt = 0; $attempt -lt 30 -and $null -eq $process; $attempt++) {
+            Start-Sleep -Seconds 1
+            $process = Get-Process -Name rustdesk -ErrorAction SilentlyContinue |
+              Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+          }
+          if ($null -eq $process) { throw 'Controlled client did not restart its GUI process' }
+          $process.Id | Set-Content controlled.pid
+          Start-Sleep -Seconds 20
+          @'
+          import json, subprocess, time
+          helper = ['python', '.github/scripts/office_api.py']
+          with open('controlled-identity-before.json') as f:
+              before = json.load(f)
+          for _ in range(30):
+              devices = json.loads(subprocess.check_output(helper + ['GET', '/api/v1/devices'], text=True))['devices']
+              matches = [d for d in devices if d.get('name') == __import__('os').environ['CI_DEVICE_NAME']]
+              device = next((d for d in matches if d['device_number'] == before['device_number']), None)
+              if device and device['presence'] == 'online':
+                  break
+              time.sleep(5)
+          else:
+              raise RuntimeError('Restarted controlled device did not come back online')
+          if len(matches) != 1:
+              raise RuntimeError(f'Controlled restart created duplicate devices: {len(matches)}')
+          for key in ('device_number', 'rustdesk_id', 'created_at'):
+              if device[key] != before[key]:
+                  raise RuntimeError(f'Controlled identity changed after restart: {key}')
+          if device['approval_status'] != 'approved':
+              raise RuntimeError('Controlled approval did not survive restart')
+          with open('controlled-restart-result.json', 'w') as f:
+              json.dump({'restart_online': True, 'identity_unchanged': True, 'duplicate_devices': 0}, f)
+          print('DPAPI credentials decrypted; number, RustDesk ID and approval survived restart')
           '@ | python -
       - name: Wait for the controller session
         shell: pwsh
@@ -178,6 +258,16 @@ jobs:
           else:
               raise RuntimeError('Remote mouse or keyboard input was not observed')
           '@ | python -
+          $logDirectory = Join-Path $env:APPDATA 'RustDesk/log'
+          $switchRejected = $false
+          for ($attempt = 0; $attempt -lt 60 -and -not $switchRejected; $attempt++) {
+            Start-Sleep -Seconds 2
+            if (Test-Path $logDirectory) {
+              $switchRejected = [bool](Get-ChildItem $logDirectory -File | Select-String -Quiet -Pattern 'Rejected Switch Sides request by controlled compile-time role policy')
+            }
+          }
+          if (-not $switchRejected) { throw 'Controlled device did not reject the real Switch Sides request' }
+          'switch_sides_rejected=true' | Set-Content controlled-switch-sides-result.txt
       - name: Collect controlled authorization diagnostics
         if: always()
         shell: pwsh
@@ -185,7 +275,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $logDirectory = Join-Path $env:APPDATA 'RustDesk/log'
-          $patterns = @('Rejected unauthorized office login', 'Office device', 'Office heartbeat', 'Office enrollment')
+          $patterns = @('Rejected unauthorized office login', 'Rejected outgoing connection', 'Rejected Switch Sides', 'Office device', 'Office heartbeat', 'Office enrollment')
           $lines = @()
           if (Test-Path $logDirectory) {
             $lines = @(Get-ChildItem $logDirectory -File | Select-String -Pattern $patterns | ForEach-Object { $_.Line })
@@ -199,6 +289,10 @@ jobs:
           path: |
             controlled-input.txt
             controlled-authorization.log
+            controlled-outgoing-rejection.txt
+            controlled-switch-sides-result.txt
+            controlled-persistence.json
+            controlled-restart-result.json
           if-no-files-found: warn
       - name: Stop portable controlled client
         if: always()
@@ -247,18 +341,24 @@ jobs:
           for _ in range(40):
               devices = json.loads(subprocess.check_output(helper + ['GET', '/api/v1/devices'], text=True))['devices']
               device = next((d for d in devices if d.get('name') == expected), None)
-              if device and device['approval_status'] == 'approved' and device['presence'] == 'online':
-                  print(f"Connecting to controlled device {device['device_number']}")
+              if device and device['presence'] == 'online':
+                  print(f"Found controlled device {device['device_number']} in {device['approval_status']} state")
                   with open('controlled-id.txt', 'w') as f:
                       f.write(device['rustdesk_id'])
-                  print('Waiting for the controlled client to refresh its approval cache')
-                  time.sleep(45)
+                  with open('controlled-number.txt', 'w') as f:
+                      f.write(device['device_number'])
+                  with open('controlled-approval-before.txt', 'w') as f:
+                      f.write(device['approval_status'])
                   break
               time.sleep(5)
           else:
               raise RuntimeError('Controlled device was not available')
           '@ | python -
           $exe = (Resolve-Path 'controller/RustDesk-Office-controller-x64.exe').Path
+          $configDirectory = Join-Path $env:APPDATA 'RustDesk/config'
+          New-Item -ItemType Directory -Force -Path $configDirectory | Out-Null
+          $shortcutJson = '{"enabled":true,"pass_through":false,"bindings":[{"action":"switch_sides","mods":["primary","alt","shift"],"key":"x"}]}'
+          "[options]`nkeyboard-shortcuts = '$shortcutJson'" | Set-Content (Join-Path $configDirectory 'RustDesk_local.toml')
           Get-Process | Where-Object { $_.ProcessName -like '*rustdesk*' } | Stop-Process -Force -ErrorAction SilentlyContinue
           Start-Process $exe | Out-Null
           $controller = $null
@@ -268,6 +368,42 @@ jobs:
               Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
           }
           if ($null -eq $controller) { throw 'Portable controller did not start its child process' }
+          $controller.Id | Set-Content controller.pid
+          Start-Sleep -Seconds 15
+          $approvalBefore = (Get-Content controlled-approval-before.txt -Raw).Trim()
+          if ($approvalBefore -ne 'pending') { throw "Expected a pending device, got $approvalBefore" }
+          $peer = (Get-Content controlled-id.txt -Raw).Trim()
+          Start-Process $exe -ArgumentList @('--connect', $peer, '--password', $env:CI_PASSWORD, '--relay') | Out-Null
+          $controllerLogDirectory = Join-Path $env:APPDATA 'RustDesk/log'
+          $pendingRejected = $false
+          for ($attempt = 0; $attempt -lt 30 -and -not $pendingRejected; $attempt++) {
+            Start-Sleep -Seconds 2
+            if (Test-Path $controllerLogDirectory) {
+              $pendingRejected = [bool](Get-ChildItem $controllerLogDirectory -File | Select-String -Quiet -Pattern 'Rejected office connection because device approval is pending')
+            }
+          }
+          if (-not $pendingRejected) { throw 'Controller did not reject the real pending-device connection attempt' }
+          '{"pending_rejected":true}' | Set-Content controller-pending-rejection.json
+          Get-Process -Name rustdesk -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          @'
+          import json, subprocess, time
+          helper = ['python', '.github/scripts/office_api.py']
+          with open('controlled-number.txt') as f:
+              number = f.read().strip()
+          device = json.loads(subprocess.check_output(helper + ['POST', f'/api/v1/devices/{number}/approve'], text=True))['device']
+          if device['approval_status'] != 'approved':
+              raise RuntimeError('Device approval failed')
+          print('Approved the test device after pending rejection; waiting for authorization refresh')
+          time.sleep(45)
+          '@ | python -
+          Start-Process $exe | Out-Null
+          $controller = $null
+          for ($attempt = 0; $attempt -lt 30 -and $null -eq $controller; $attempt++) {
+            Start-Sleep -Seconds 1
+            $controller = Get-Process -Name rustdesk -ErrorAction SilentlyContinue |
+              Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+          }
+          if ($null -eq $controller) { throw 'Controller did not restart after approval' }
           $controller.Id | Set-Content controller.pid
           Start-Sleep -Seconds 15
           Add-Type -AssemblyName System.Windows.Forms
@@ -339,6 +475,44 @@ jobs:
             -LogPath 'controller-windows.csv'
           Start-Sleep -Seconds 20
           Save-Screen 'controller-session-input.png'
+          & '.github/scripts/office_input_driver.ps1' `
+            -Peer $peer `
+            -Marker $env:CI_INPUT_EXPECTED `
+            -LogPath 'controller-switch-sides-windows.csv' `
+            -RequestSwitchSides
+          Start-Sleep -Seconds 12
+          Save-Screen 'controller-session-switch-sides.png'
+          @'
+          import json, subprocess
+          helper = ['python', '.github/scripts/office_api.py']
+          with open('controlled-number.txt') as f:
+              number = f.read().strip()
+          device = json.loads(subprocess.check_output(helper + ['POST', f'/api/v1/devices/{number}/disable'], text=True))['device']
+          if device['approval_status'] != 'disabled':
+              raise RuntimeError('Device disable operation failed')
+          print('Disabled the test device after the Switch Sides request')
+          '@ | python -
+          Start-Sleep -Seconds 45
+          $exe = (Resolve-Path 'controller/RustDesk-Office-controller-x64.exe').Path
+          $peerArgument = if ($env:CI_ROUTE -in @('domestic', 'overseas')) {
+            "$peer/r=$env:CI_ROUTE"
+          } else {
+            $peer
+          }
+          $disabledArguments = @('--connect', $peerArgument, '--password', $env:CI_PASSWORD)
+          if ($env:CI_ROUTE -ne 'p2p') { $disabledArguments += '--relay' }
+          Start-Process $exe -ArgumentList $disabledArguments | Out-Null
+          $controllerLogDirectory = Join-Path $env:APPDATA 'RustDesk/log'
+          $disabledRejected = $false
+          for ($attempt = 0; $attempt -lt 30 -and -not $disabledRejected; $attempt++) {
+            Start-Sleep -Seconds 2
+            if (Test-Path $controllerLogDirectory) {
+              $disabledRejected = [bool](Get-ChildItem $controllerLogDirectory -File | Select-String -Quiet -Pattern 'Rejected office connection because device approval is disabled')
+            }
+          }
+          if (-not $disabledRejected) { throw 'Controller did not reject the real disabled-device connection attempt' }
+          '{"disabled_rejected":true}' | Set-Content controller-disabled-rejection.json
+          Save-Screen 'controller-session-disabled-rejected.png'
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
@@ -347,6 +521,8 @@ jobs:
             controller-session*.png
             controller-*.csv
             controller-startup-events.txt
+            controller-pending-rejection.json
+            controller-disabled-rejection.json
           if-no-files-found: warn
       - name: Stop controller
         if: always()
