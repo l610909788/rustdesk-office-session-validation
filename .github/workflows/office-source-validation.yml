@@ -1,0 +1,116 @@
+name: office-private-source-validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Private source ref to validate without publishing source or binaries
+        default: main
+        required: true
+        type: string
+      bridge_run_id:
+        description: Successful private build containing the compatible bridge artifact
+        default: '48012514991'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: office-source-validation-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: '1.75'
+  LLVM_VERSION: '15.0.6'
+  VCPKG_COMMIT_ID: '9e593bb18ea69cc5095e012465dcd675a822ed0d'
+  RUSTDESK_OFFICE_ROLE: controlled
+  RUSTDESK_OFFICE_MASTER_KEY_ID: office-master-01
+  RUSTDESK_OFFICE_MASTER_PUBLIC: ${{ secrets.OFFICE_MASTER_PUBLIC }}
+  RUSTDESK_OFFICE_ENROLLMENT_TOKEN: ${{ secrets.OFFICE_ENROLLMENT_TOKEN }}
+  RUSTDESK_OFFICE_API_BASE: ${{ vars.OFFICE_API_BASE }}
+  RUSTDESK_OFFICE_OVERSEAS_RELAY: '8.218.68.152'
+  RUSTDESK_OFFICE_RENDEZVOUS_SERVER: '8.134.179.190'
+  RUSTDESK_OFFICE_HBBS_PUBLIC_KEY: '7STOH5M3igpLDVyQ9X+gjFlEHw2BwlppxgOgfLdiV8Q='
+  RUSTDESK_OFFICE_CA_CERT: ${{ github.workspace }}/source/deploy/management-ca.crt
+
+jobs:
+  windows-source-tests:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Checkout private source into the disposable runner
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          repository: l610909788/rustdesk-office-build
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.OFFICE_BUILD_READ_TOKEN }}
+          persist-credentials: false
+          submodules: recursive
+          path: source
+
+      - name: Restore generated bridge without publishing it
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: bridge-artifact
+          github-token: ${{ secrets.OFFICE_BUILD_READ_TOKEN }}
+          repository: l610909788/rustdesk-office-build
+          run-id: ${{ inputs.bridge_run_id }}
+          path: source
+
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+
+      - name: Install locked native dependencies
+        working-directory: source
+        shell: bash
+        run: |
+          export VCPKG_BINARY_SOURCES=clear
+          export VCPKG_DEFAULT_HOST_TRIPLET=x64-windows-static
+          "$VCPKG_ROOT/vcpkg" install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Verify validation role has no controller secret
+        shell: pwsh
+        run: |
+          if (Test-Path Env:RUSTDESK_OFFICE_MASTER_SECRET) { throw 'Source validation must not receive the controller secret' }
+          if ([string]::IsNullOrWhiteSpace($env:RUSTDESK_OFFICE_MASTER_PUBLIC)) { throw 'Controlled source validation needs the master public key' }
+          if ([string]::IsNullOrWhiteSpace($env:RUSTDESK_OFFICE_ENROLLMENT_TOKEN)) { throw 'Controlled source validation needs its enrollment token' }
+
+      - name: Run office video quality tests
+        working-directory: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --release --lib video_qos --features flutter,hwcodec,vram,office-controlled
+          if ($LASTEXITCODE -ne 0) { throw 'Video QoS tests failed' }
+          cargo test --locked --release --lib server::video_service::tests --features flutter,hwcodec,vram,office-controlled
+          if ($LASTEXITCODE -ne 0) { throw 'Video service dimension tests failed' }
+          cargo test --locked --release -p scrap scales_bgra_capture_for_transport
+          if ($LASTEXITCODE -ne 0) { throw 'BGRA transport scaling test failed' }
+
+      - name: Record non-sensitive validation summary
+        if: always()
+        shell: pwsh
+        working-directory: source
+        run: |
+          $sha = git rev-parse HEAD
+          "Private source ref: $sha" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          'Validation only: no source, executable, secret, or private build artifact was uploaded.' | Out-File -Append $env:GITHUB_STEP_SUMMARY
