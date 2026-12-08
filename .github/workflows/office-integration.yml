@@ -1,0 +1,362 @@
+name: office-windows-integration
+
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_run_id:
+        description: Successful office-windows workflow run id
+        required: true
+        type: string
+      route:
+        description: Connection route to validate
+        default: auto
+        type: choice
+        options:
+          - auto
+          - domestic
+          - overseas
+          - p2p
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RUSTDESK_OFFICE_MASTER_KEY_ID: office-master-01
+  RUSTDESK_OFFICE_MASTER_SECRET: ${{ secrets.OFFICE_MASTER_SECRET }}
+  RUSTDESK_OFFICE_API_BASE: ${{ vars.OFFICE_API_BASE }}
+  RUSTDESK_OFFICE_CA_CERT: deploy/management-ca.crt
+  CI_DEVICE_NAME: ci-windows-${{ github.run_id }}
+  CI_PASSWORD: Office-${{ github.run_id }}-aA9!
+  CI_INPUT_EXPECTED: OfficeInput${{ github.run_id }}
+  CI_ROUTE: ${{ inputs.route }}
+
+jobs:
+  controlled:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          submodules: recursive
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: rustdesk-office-controlled-x64
+          github-token: ${{ secrets.OFFICE_BUILD_READ_TOKEN }}
+          repository: l610909788/rustdesk-office-build
+          run-id: ${{ inputs.artifact_run_id }}
+          path: controlled
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --disable-pip-version-check requests pynacl
+      - name: Start portable controlled client
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $sinkScript = (Resolve-Path '.github/scripts/office_controlled_sink.ps1').Path
+          $capturePath = Join-Path $PWD 'controlled-input.txt'
+          $sink = Start-Process powershell.exe -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $sinkScript,
+            '-CapturePath', $capturePath,
+            '-FrameMarker', $env:CI_INPUT_EXPECTED
+          ) -PassThru
+          $sink.Id | Set-Content controlled-input-sink.pid
+          for ($attempt = 0; $attempt -lt 20 -and -not (Test-Path $capturePath); $attempt++) {
+            Start-Sleep -Seconds 1
+          }
+          if (-not (Test-Path $capturePath)) { throw 'Controlled input sink did not start' }
+          $exe = (Resolve-Path 'controlled/RustDesk-Office-controlled-x64.exe').Path
+          $passwordOut = Join-Path $PWD 'controlled-password.stdout.txt'
+          $passwordErr = Join-Path $PWD 'controlled-password.stderr.txt'
+          $passwordProcess = Start-Process $exe -ArgumentList @('--password', $env:CI_PASSWORD) `
+            -PassThru -RedirectStandardOutput $passwordOut -RedirectStandardError $passwordErr
+          $passwordProcess.WaitForExit()
+          $passwordSaved = $false
+          for ($attempt = 0; $attempt -lt 30 -and -not $passwordSaved; $attempt++) {
+            Start-Sleep -Seconds 1
+            if (Test-Path $passwordOut) {
+              $passwordSaved = ((Get-Content $passwordOut -Raw -ErrorAction SilentlyContinue) -match 'Done!')
+            }
+          }
+          if (-not $passwordSaved) {
+            if (Test-Path $passwordOut) { Get-Content $passwordOut }
+            if (Test-Path $passwordErr) { Get-Content $passwordErr }
+            throw 'Portable password setup did not confirm success'
+          }
+          Get-Process | Where-Object { $_.ProcessName -like '*rustdesk*' } | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Process $exe | Out-Null
+          $process = $null
+          for ($attempt = 0; $attempt -lt 30 -and $null -eq $process; $attempt++) {
+            Start-Sleep -Seconds 1
+            $process = Get-Process -Name rustdesk -ErrorAction SilentlyContinue |
+              Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+          }
+          if ($null -eq $process) { throw 'Portable controlled client did not start its child process' }
+          $process.Id | Set-Content controlled.pid
+          Start-Sleep -Seconds 20
+          $process.Refresh()
+          if ($process.HasExited) { throw 'Portable controlled child exited at startup' }
+      - name: Verify enrollment and approve test device
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          import json, os, subprocess, time
+          helper = ['python', '.github/scripts/office_api.py']
+          def api(method, target, payload=None):
+              args = helper + [method, target]
+              if payload is not None:
+                  args.append(json.dumps(payload, ensure_ascii=False))
+              return json.loads(subprocess.check_output(args, text=True))
+          hostname = os.environ['COMPUTERNAME']
+          expected = os.environ['CI_DEVICE_NAME']
+          device = None
+          for _ in range(30):
+              devices = api('GET', '/api/v1/devices')['devices']
+              candidates = [d for d in devices if d.get('name', '').casefold() == hostname.casefold()]
+              device = max(candidates, key=lambda d: d.get('created_at', ''), default=None)
+              if device:
+                  break
+              time.sleep(5)
+          if not device:
+              raise RuntimeError('Portable controlled client did not enroll')
+          number = device['device_number']
+          print(f"Selected controlled device {number}, enrolled at {device['created_at']}")
+          if device['approval_status'] == 'pending':
+              device = api('POST', f'/api/v1/devices/{number}/approve')['device']
+          device = api('PATCH', f'/api/v1/devices/{number}', {'name': expected, 'remarks': 'Disposable Windows integration device'})['device']
+          print(f"Controlled device {number} approval is {device['approval_status']}")
+          for _ in range(20):
+              device = next(d for d in api('GET', '/api/v1/devices')['devices'] if d['device_number'] == number)
+              if device['approval_status'] == 'approved' and device['presence'] == 'online':
+                  print(f"Controlled device {number} is approved and online")
+                  break
+              time.sleep(5)
+          else:
+              raise RuntimeError(f"Controlled device did not become online: {device['approval_status']}/{device['presence']}, last_seen={device['last_seen_at']}")
+          '@ | python -
+      - name: Wait for the controller session
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          import json, os, subprocess, time
+          helper = ['python', '.github/scripts/office_api.py']
+          expected = os.environ['CI_DEVICE_NAME']
+          expected_route = {'domestic': 'domestic', 'overseas': 'hongkong', 'p2p': 'p2p'}.get(os.environ['CI_ROUTE'])
+          for _ in range(100):
+              devices = json.loads(subprocess.check_output(helper + ['GET', '/api/v1/devices'], text=True))['devices']
+              device = next(d for d in devices if d['device_number'] and d.get('name') == expected)
+              records = json.loads(subprocess.check_output(helper + ['GET', '/api/v1/connections?limit=100&offset=0'], text=True))['connections']
+              matching = [r for r in records if r['device_number'] == device['device_number']]
+              latest = matching[0] if matching else None
+              if latest and latest['status'] in ('connected', 'success'):
+                  if expected_route and latest.get('route') != expected_route:
+                      raise RuntimeError(f"Unexpected route: {latest.get('route')}")
+                  print(f"Controller transport session established via {latest.get('route')}")
+                  break
+              if latest and latest['status'] in ('failed', 'rejected', 'aborted'):
+                  raise RuntimeError(f"Controller connection failed: {latest.get('failure_reason')}")
+              time.sleep(5)
+          else:
+              raise RuntimeError('Controller did not connect before timeout')
+          expected_input = os.environ['CI_INPUT_EXPECTED']
+          for _ in range(40):
+              try:
+                  with open('controlled-input.txt', encoding='utf-8-sig') as f:
+                      captured = f.read()
+              except FileNotFoundError:
+                  captured = ''
+              if 'mouse=true' in captured.lower() and f'text={expected_input}' in captured:
+                  print('Controlled device received remote mouse and keyboard input')
+                  break
+              time.sleep(3)
+          else:
+              raise RuntimeError('Remote mouse or keyboard input was not observed')
+          '@ | python -
+      - name: Collect controlled authorization diagnostics
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $logDirectory = Join-Path $env:APPDATA 'RustDesk/log'
+          $patterns = @('Rejected unauthorized office login', 'Office device', 'Office heartbeat', 'Office enrollment')
+          $lines = @()
+          if (Test-Path $logDirectory) {
+            $lines = @(Get-ChildItem $logDirectory -File | Select-String -Pattern $patterns | ForEach-Object { $_.Line })
+          }
+          $lines | Set-Content controlled-authorization.log
+      - name: Upload controlled input evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: office-controlled-integration-input
+          path: |
+            controlled-input.txt
+            controlled-authorization.log
+          if-no-files-found: warn
+      - name: Stop portable controlled client
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (Test-Path controlled.pid) {
+            $processId = Get-Content controlled.pid
+            Get-Process -Id $processId -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() } | Out-Null
+            Start-Sleep -Seconds 5
+            Get-Process -Id $processId -ErrorAction SilentlyContinue | Stop-Process -Force
+          }
+          if (Test-Path controlled-input-sink.pid) {
+            $sinkId = Get-Content controlled-input-sink.pid
+            Get-Process -Id $sinkId -ErrorAction SilentlyContinue | Stop-Process -Force
+          }
+
+  controller:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          submodules: recursive
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: rustdesk-office-controller-x64
+          github-token: ${{ secrets.OFFICE_BUILD_READ_TOKEN }}
+          repository: l610909788/rustdesk-office-build
+          run-id: ${{ inputs.artifact_run_id }}
+          path: controller
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --disable-pip-version-check requests pynacl
+      - name: Connect controller to the test device
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          import json, os, subprocess, time
+          helper = ['python', '.github/scripts/office_api.py']
+          expected = os.environ['CI_DEVICE_NAME']
+          for _ in range(40):
+              devices = json.loads(subprocess.check_output(helper + ['GET', '/api/v1/devices'], text=True))['devices']
+              device = next((d for d in devices if d.get('name') == expected), None)
+              if device and device['approval_status'] == 'approved' and device['presence'] == 'online':
+                  print(f"Connecting to controlled device {device['device_number']}")
+                  with open('controlled-id.txt', 'w') as f:
+                      f.write(device['rustdesk_id'])
+                  print('Waiting for the controlled client to refresh its approval cache')
+                  time.sleep(45)
+                  break
+              time.sleep(5)
+          else:
+              raise RuntimeError('Controlled device was not available')
+          '@ | python -
+          $exe = (Resolve-Path 'controller/RustDesk-Office-controller-x64.exe').Path
+          Get-Process | Where-Object { $_.ProcessName -like '*rustdesk*' } | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Process $exe | Out-Null
+          $controller = $null
+          for ($attempt = 0; $attempt -lt 30 -and $null -eq $controller; $attempt++) {
+            Start-Sleep -Seconds 1
+            $controller = Get-Process -Name rustdesk -ErrorAction SilentlyContinue |
+              Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+          }
+          if ($null -eq $controller) { throw 'Portable controller did not start its child process' }
+          $controller.Id | Set-Content controller.pid
+          Start-Sleep -Seconds 15
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+          $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+          $graphics.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bitmap.Size)
+          $bitmap.Save((Join-Path $PWD 'controller-session-startup.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+          $graphics.Dispose()
+          $bitmap.Dispose()
+          Get-Process | Where-Object { $_.ProcessName -like '*rustdesk*' } | Select-Object Id, ProcessName, Responding, MainWindowTitle | Export-Csv controller-startup-processes.csv -NoTypeInformation
+          Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-5)} -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'rustdesk' } | Select-Object TimeCreated, Id, LevelDisplayName, Message |
+            Out-File controller-startup-events.txt
+          $controller.Refresh()
+          if ($controller.HasExited) { throw 'Portable controller child exited at startup' }
+          if (-not $controller.Responding) { throw 'Portable controller child is not responding' }
+          $peer = (Get-Content controlled-id.txt -Raw).Trim()
+          $peerArgument = if ($env:CI_ROUTE -in @('domestic', 'overseas')) {
+            "$peer/r=$env:CI_ROUTE"
+          } else {
+            $peer
+          }
+          $arguments = @('--connect', $peerArgument, '--password', $env:CI_PASSWORD)
+          if ($env:CI_ROUTE -ne 'p2p') { $arguments += '--relay' }
+          Start-Process $exe -ArgumentList $arguments
+      - name: Capture controller windows and verify session
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          function Save-Screen($path) {
+            $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+            $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            $graphics.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bitmap.Size)
+            $bitmap.Save((Join-Path $PWD $path), [System.Drawing.Imaging.ImageFormat]::Png)
+            $graphics.Dispose()
+            $bitmap.Dispose()
+          }
+          Save-Screen 'controller-session.png'
+          @'
+          import json, os, subprocess, time
+          helper = ['python', '.github/scripts/office_api.py']
+          expected = os.environ['CI_DEVICE_NAME']
+          for _ in range(24):
+              devices = json.loads(subprocess.check_output(helper + ['GET', '/api/v1/devices'], text=True))['devices']
+              device = next(d for d in devices if d.get('name') == expected)
+              records = json.loads(subprocess.check_output(helper + ['GET', '/api/v1/connections?limit=100&offset=0'], text=True))['connections']
+              matching = [r for r in records if r['device_number'] == device['device_number']]
+              if any(r['status'] in ('connected', 'success') for r in matching):
+                  print('Controller reports an established transport session')
+                  break
+              if any(r['status'] == 'failed' for r in matching):
+                  raise RuntimeError('Controller connection failed')
+              time.sleep(5)
+          else:
+              raise RuntimeError('No established controller session')
+          time.sleep(20)
+          '@ | python -
+          Save-Screen 'controller-session-connected.png'
+          $peer = (Get-Content controlled-id.txt -Raw).Trim()
+          & '.github/scripts/office_input_driver.ps1' `
+            -Peer $peer `
+            -Marker $env:CI_INPUT_EXPECTED `
+            -LogPath 'controller-windows.csv'
+          Start-Sleep -Seconds 20
+          Save-Screen 'controller-session-input.png'
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: office-controller-integration-screenshots
+          path: |
+            controller-session*.png
+            controller-*.csv
+            controller-startup-events.txt
+          if-no-files-found: warn
+      - name: Stop controller
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (Test-Path controller.pid) {
+            $processId = Get-Content controller.pid
+            Get-Process -Id $processId -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() } | Out-Null
+            Start-Sleep -Seconds 8
+            Get-Process -Id $processId -ErrorAction SilentlyContinue | Stop-Process -Force
+          }
