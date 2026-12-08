@@ -1,0 +1,6 @@
+controller/
+controlled/
+*.png
+*.csv
+*.txt
+*.log
