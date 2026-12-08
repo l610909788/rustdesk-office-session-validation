@@ -502,6 +502,47 @@ jobs:
             -RequestSwitchSides
           Start-Sleep -Seconds 12
           Save-Screen 'controller-session-switch-sides.png'
+          $apiUri = [Uri]$env:RUSTDESK_OFFICE_API_BASE
+          $firewallRule = "OfficeIntegrationBlockApi-$($env:GITHUB_RUN_ID)"
+          New-NetFirewallRule -DisplayName $firewallRule -Direction Outbound -Action Block -Protocol TCP -RemotePort $apiUri.Port | Out-Null
+          try {
+            & '.github/scripts/office_input_driver.ps1' `
+              -Peer $peer `
+              -Marker $env:CI_INPUT_EXPECTED `
+              -LogPath 'controller-close-session-windows.csv' `
+              -CloseSession
+            $queuePath = Join-Path $env:APPDATA 'RustDesk/config/office-connection-updates.json'
+            $queued = $false
+            for ($attempt = 0; $attempt -lt 30 -and -not $queued; $attempt++) {
+              Start-Sleep -Seconds 2
+              if (Test-Path $queuePath) {
+                $pendingUpdates = @(Get-Content $queuePath -Raw | ConvertFrom-Json)
+                $queued = $pendingUpdates.Count -gt 0
+              }
+            }
+            if (-not $queued) { throw 'Closing during an API outage did not persist connection updates' }
+          } finally {
+            Remove-NetFirewallRule -DisplayName $firewallRule -ErrorAction SilentlyContinue
+          }
+          @'
+          import json, os, subprocess, time
+          helper = ['python', '.github/scripts/office_api.py']
+          expected = os.environ['CI_DEVICE_NAME']
+          for _ in range(40):
+              devices = json.loads(subprocess.check_output(helper + ['GET', '/api/v1/devices'], text=True))['devices']
+              device = next(d for d in devices if d.get('name') == expected)
+              records = json.loads(subprocess.check_output(helper + ['GET', '/api/v1/connections?limit=100&offset=0'], text=True))['connections']
+              matching = [r for r in records if r['device_number'] == device['device_number']]
+              if any(r['status'] == 'success' and r.get('established_at') and r.get('ended_at') for r in matching):
+                  with open('controller-offline-replay-result.json', 'w') as f:
+                      json.dump({'offline_queue_replayed': True, 'final_status': 'success'}, f)
+                  print('Offline connection-end event was replayed after API recovery')
+                  break
+              time.sleep(3)
+          else:
+              raise RuntimeError('Offline connection updates were not replayed')
+          '@ | python -
+          Save-Screen 'controller-session-offline-replayed.png'
           @'
           import json, subprocess
           helper = ['python', '.github/scripts/office_api.py']
@@ -543,6 +584,7 @@ jobs:
             controller-startup-events.txt
             controller-pending-rejection.json
             controller-disabled-rejection.json
+            controller-offline-replay-result.json
           if-no-files-found: warn
       - name: Stop controller
         if: always()

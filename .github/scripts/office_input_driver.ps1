@@ -5,7 +5,8 @@ param(
     [string]$Marker,
     [Parameter(Mandatory = $true)]
     [string]$LogPath,
-    [switch]$RequestSwitchSides
+    [switch]$RequestSwitchSides,
+    [switch]$CloseSession
 )
 
 if ($Marker -notmatch '^[A-Za-z0-9]+$') {
@@ -82,6 +83,16 @@ namespace OfficeIntegration {
             keybd_event(key, scan, 0, UIntPtr.Zero);
             System.Threading.Thread.Sleep(80);
             keybd_event(key, scan, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        }
+
+        public static void CloseSession() {
+            Tap(0x1B); // Dismiss any remaining transient dialog.
+            System.Threading.Thread.Sleep(300);
+            keybd_event(0x12, (byte)MapVirtualKey(0x12, 0), 0, UIntPtr.Zero); // Alt
+            Tap(0x73); // F4
+            keybd_event(0x12, (byte)MapVirtualKey(0x12, 0), KEYEVENTF_KEYUP, UIntPtr.Zero);
+            System.Threading.Thread.Sleep(1500);
+            Tap(0x0D); // Confirm a close prompt if one is shown.
         }
 
         public static void SendSwitchSidesShortcut() {
@@ -161,7 +172,10 @@ $y = [int](($rectangle.Top + $rectangle.Bottom) / 2)
 [OfficeIntegration.WindowTools]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
 [OfficeIntegration.WindowTools]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
 Start-Sleep -Seconds 2
-if ($RequestSwitchSides) {
+if ($CloseSession) {
+    [OfficeIntegration.WindowTools]::CloseSession()
+    Write-Output "Closed remote session window $($target.Title)"
+} elseif ($RequestSwitchSides) {
     [OfficeIntegration.WindowTools]::SendSwitchSidesShortcut()
     Write-Output "Sent and confirmed the Switch Sides shortcut in window $($target.Title)"
 } else {
