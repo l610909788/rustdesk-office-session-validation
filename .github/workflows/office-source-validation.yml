@@ -105,6 +105,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Video service dimension tests failed' }
           cargo test --locked --release -p scrap scales_bgra_capture_for_transport
           if ($LASTEXITCODE -ne 0) { throw 'BGRA transport scaling test failed' }
+          cargo test --locked --release --lib office_metadata --features flutter,hwcodec,vram,office-controlled
+          if ($LASTEXITCODE -ne 0) { throw 'Office signed metadata tests failed' }
+          cargo test --locked --release --lib updater::office::tests --features flutter,hwcodec,vram,office-controlled
+          if ($LASTEXITCODE -ne 0) { throw 'Office update transaction tests failed' }
+          cargo test --locked --release -p rustdesk-portable-packer office_update_tests
+          if ($LASTEXITCODE -ne 0) { throw 'Portable update rollback tests failed' }
 
       - name: Record non-sensitive validation summary
         if: always()
